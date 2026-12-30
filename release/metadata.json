@@ -1,0 +1,47 @@
+{
+  "repository": "FloorIsGround/marrow-weather-changer",
+  "module": "mod",
+  "name": "Weather Changer",
+  "id": "weather-changer",
+  "version": "0.1.0",
+  "side": "client",
+  "install": "Client only",
+  "sdk": "^0.3.26",
+  "caps": [
+    "Render",
+    "WorldRead",
+    "Input",
+    "Hud",
+    "Assets",
+    "Save"
+  ],
+  "license": "MIT",
+  "definitions": {},
+  "upstream": "https://www.curseforge.com/minecraft/mc-mods/weather-changer/files/6673581",
+  "proof": "https://github.com/FloorIsGround/marrow-weather-changer/blob/main/LICENSE",
+  "upstream_license": "MIT",
+  "source_commit": "d670bcb2afb6af3a22b95a6abddde088cf93da7a",
+  "shots": [
+    {
+      "id": "clear",
+      "title": "Clear skies above a lakeside cottage."
+    },
+    {
+      "id": "rain",
+      "before": "clear",
+      "title": "Local rain falls over the lake while the server stays clear."
+    },
+    {
+      "id": "thunder",
+      "title": "Thunder darkens the sky without changing the time of day."
+    }
+  ],
+  "client_checks": 642,
+  "reference": "Weather Changer 1.2.2 (clean-room MIT)",
+  "authors": "FloorIsGround and contributors",
+  "summary": "Choose clear skies, rain or thunder locally without affecting the server or other players.",
+  "use": "Run /cweather rain, /cweather thunder, /cweather clear or /cweather off. Open /cweather controls (or Mod Menu) to bind keys and toggle the optional session timer.",
+  "limit": "Client-only display override. Thunder does not spawn lightning, and crops, snow accumulation and Riptide follow the real server weather. Keybindings live in /cweather controls instead of Options > Controls so Marrow servers retain the client pack. The optional timer resets on restart.",
+  "credit": "Independent clean-room MIT Blood implementation with zero bundled upstream code, textures, audio or icons. Minecraft supplies all world and sky visuals.",
+  "check": "Two-player dedicated multiplayer verified Viewer switching through clear, rain, thunder, reconnect and off while Observer and the server retained the real server weather."
+}

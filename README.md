@@ -5,14 +5,21 @@ Choose a clear sky, rain or thunder on your own screen. Other players see the se
 <!-- release-gallery -->
 ![Clear skies above a lakeside cottage.](docs/media/clear.png)
 
+[Download 0.1.0](https://github.com/FloorIsGround/marrow-weather-changer/releases/tag/v0.1.0) · Client only · [Release checks](release/README.md)
+
 <details>
-<summary>See the same view in rain and thunder</summary>
+<summary>More gameplay screenshots</summary>
 
 ![Local rain falls over the lake while the server stays clear.](docs/media/rain.png)
 
+Local rain falls over the lake while the server stays clear.
+
 ![Thunder darkens the sky without changing the time of day.](docs/media/thunder.png)
 
+Thunder darkens the sky without changing the time of day.
+
 </details>
+
 <!-- /release-gallery -->
 
 ## Change the weather

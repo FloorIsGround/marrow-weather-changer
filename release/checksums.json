@@ -1,0 +1,25 @@
+{
+  "layers": [
+    {
+      "kind": "code",
+      "file": "weather-changer-0.1.0.marrow",
+      "blake3": "ffd2d9abc855714fcf7178100d2ff74574486befcbe0b7c5916e1bdd6508ac5e",
+      "size": 13422,
+      "entries": 9,
+      "sha256": "7f9639ba20cb206bfbe7dce39ebeb4c09b7b0dac4f4cd1239cdc1d0ea1d8d8f2"
+    },
+    {
+      "kind": "assets",
+      "file": "weather-changer-assets-0bf590c4.zip",
+      "blake3": "0bf590c4e219d72f10fa9db3e3e11f39410ad88dff4873a3e93db5b1355a6b43",
+      "size": 539,
+      "entries": 1,
+      "sha256": "bc6e0c74837f0ea71c38ffdbcb3b2bdbf3c633a9e28c61c160302e8df505931a"
+    }
+  ],
+  "gameplay_sha256": {
+    "clear": "bafd63fee9ea9ffc741c6f453369a9f4e0b19d6872a169d57023b010bd6d7b07",
+    "rain": "28d0228b7791873a54a5fbc3fea3ea8b59b3e8dc9f46f52e2312dc01e8708f68",
+    "thunder": "d8041a27bcd9b51fd8b35eadeb160d89975f99a4194a0e421559e49b66b1fdd3"
+  }
+}
