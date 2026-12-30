@@ -1,0 +1,177 @@
+namespace weather_changer
+
+// A native Keybind descriptor emits MCNT, which disqualifies an otherwise
+// local client pack from retention on Marrow 0.3.26. Use the host's read-only
+// key catalog and press events. Never edit vanilla's options or cancel play.
+priv const UNBOUND: str = "key.keyboard.unknown"
+priv const ROWS: u64 = 4
+
+priv struct Bindings {
+    codes: [i32; 4] = [0i32; 4]
+    labels: [str; 4] = ["", "", "", ""]
+    conflicts: [str; 4] = ["", "", "", ""]
+    revision: u64 = 0
+    dirty: bool = true
+}
+
+priv fn storage_key(row: u64) -> str {
+    match row { 0 => "bind_clear", 1 => "bind_off", 2 => "bind_rain", _ => "bind_thunder" }
+}
+
+priv fn decode_text(raw: [u8], length: u32) -> Option<str> {
+    if length == 0 || length.to_u64() > raw.len() { return .None }
+    try { .Some(std.text.from_utf8_slice(raw[0u64..length.to_u64()])?) }
+    catch { std.Malformed { .. } => .None, }
+}
+
+// Positive keyboard scancodes and negative mouse buttons are distinct.
+// The persistent form is always a canonical, layout-independent key name.
+@budget(max_heap_allocs: 0)
+priv fn code_for(kind: u8, code: i32) -> i32 {
+    if code < 1 { return 0 }
+    if kind == marrow.KEY_TYPE_KEYBOARD && code <= 512 { return code }
+    if kind == marrow.KEY_TYPE_MOUSE && code <= 32 { return -code }
+    0
+}
+
+priv fn pressed_code(event: marrow.RawInputEvent) -> i32 {
+    if event.action != marrow.RAW_INPUT_ACTION_PRESS { return 0 }
+    if event.kind == marrow.RAW_INPUT_KEY { return code_for(marrow.KEY_TYPE_KEYBOARD, event.native_code) }
+    if event.kind == marrow.RAW_INPUT_MOUSE_BTN { return code_for(marrow.KEY_TYPE_MOUSE, event.native_code) }
+    0
+}
+
+priv fn key_text(index: u32, part: u8) -> str needs { marrow.Input } {
+    let bytes = [0u8; 256]
+    let size = marrow.Input.known_key_text(index, part, mut bytes)
+    decode_text(bytes, size) ?? ""
+}
+
+priv fn key_name(code: i32) -> Option<str> needs { marrow.Input } {
+    if code == 0 { return .Some(UNBOUND) }
+    let start = 0u32
+    let keys = [marrow.known_key_info_empty(); 32]
+    let total = marrow.Input.known_key_count()
+    while start < total {
+        let count = marrow.Input.known_keys(start, mut keys)
+        if count == 0 || count > 32 { break }
+        for i in 0u32..count {
+            let k = keys[i.to_u64()]
+            if k.flags == 0 && code_for(k.key_type, k.code) == code {
+                let name = key_text(start + i, marrow.KNOWN_KEY_TEXT_NAME)
+                if !name.is_empty() && name != UNBOUND { return .Some(name) }
+            }
+        }
+        start += count
+    }
+    .None
+}
+
+// Resolve at load or an explicit rebind, never in the input hot path.
+priv fn read_bindings(mut b: Bindings) needs { marrow.Input, marrow.Save } {
+    let names = ["", "", "", ""]
+    let hashes = [0u64; 4]
+    let any = false
+    for row in 0u64..ROWS {
+        b.codes[row] = 0
+        b.labels[row] = ""
+        let name = marrow.Save.cfg_get(storage_key(row), UNBOUND)
+        if name == UNBOUND || name.is_empty() || name.len() > 256 { continue }
+        hashes[row] = marrow.channel_hash(name)
+        names[row] = move name
+        any = true
+    }
+    b.revision = marrow.Input.keybinds_revision()
+    b.dirty = true
+    if !any { return }
+    let start = 0u32
+    let keys = [marrow.known_key_info_empty(); 32]
+    let total = marrow.Input.known_key_count()
+    while start < total {
+        let count = marrow.Input.known_keys(start, mut keys)
+        if count == 0 || count > 32 { break }
+        for i in 0u32..count {
+            let k = keys[i.to_u64()]
+            if k.flags != 0 { continue }
+            for row in 0u64..ROWS {
+                if k.name_hash != hashes[row] { continue }
+                if names[row] != key_text(start + i, marrow.KNOWN_KEY_TEXT_NAME) { continue }
+                b.codes[row] = code_for(k.key_type, k.code)
+                b.labels[row] = key_text(start + i, marrow.KNOWN_KEY_TEXT_DISPLAY_NAME)
+                if b.labels[row].is_empty() { b.labels[row] = names[row].clone() }
+            }
+        }
+        start += count
+    }
+}
+
+priv fn bind(mut b: Bindings, row: u64, code: i32) -> bool needs { marrow.Input, marrow.Save } {
+    if row >= ROWS { return false }
+    let .Some(name) = key_name(code) else { return false }
+    marrow.Save.cfg_set(storage_key(row), name)
+    read_bindings(mut b)
+    b.codes[row] == code
+}
+
+priv fn unbind_all(mut b: Bindings) needs { marrow.Input, marrow.Save } {
+    for row in 0u64..ROWS {
+        if b.codes[row] != 0 { marrow.Save.cfg_set(storage_key(row), UNBOUND) }
+    }
+    read_bindings(mut b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bound_mode(b: Bindings, code: i32) -> Option<Mode> {
+    if code == 0 { return .None }
+    // Resolve duplicate key assignments in deterministic priority order:
+    // Thunder, Rain, Clear, then Off.
+    if b.codes[3] == code { return .Some(.Thunder) }
+    if b.codes[2] == code { return .Some(.Rain) }
+    if b.codes[0] == code { return .Some(.Clear) }
+    if b.codes[1] == code { return .Some(.Off) }
+    .None
+}
+
+priv fn add_conflict(mut text: str, label: str) {
+    if label.is_empty() || text.len() >= 192 { return }
+    if !text.is_empty() { text.push(", ") }
+    text.push(label)
+}
+
+// Respect both vanilla mappings and bindings belonging to other mods.
+// The scan runs only when opening the editor or changing a binding.
+priv fn find_conflicts(mut b: Bindings) needs { marrow.Input, marrow.Assets } {
+    b.dirty = false
+    let any = false
+    for row in 0u64..ROWS {
+        b.conflicts[row] = ""
+        if b.codes[row] == 0 { continue }
+        any = true
+        for other in 0u64..ROWS {
+            if row != other && b.codes[row] == b.codes[other] {
+                add_conflict(mut b.conflicts[row], row_label(other))
+            }
+        }
+    }
+    if !any { return }
+    let entries = [marrow.keybind_info_empty(); 24]
+    let begin = 0u32
+    let size = marrow.Input.keybind_count()
+    while begin < size {
+        let count = marrow.Input.keybinds(begin, mut entries)
+        if count == 0 || count > 24 { break }
+        for i in 0u32..count {
+            let kb = entries[i.to_u64()]
+            if !marrow.keybind_contexts_overlap(kb.context, marrow.KEYBIND_CTX_INGAME) { continue }
+            let code = code_for(kb.key_type, kb.key_code)
+            if code == 0 { continue }
+            for row in 0u64..ROWS {
+                if b.codes[row] != code { continue }
+                let bytes = [0u8; 256]
+                let length = marrow.Input.keybind_text(begin + i, marrow.KEYBIND_TEXT_DISPLAY_NAME, mut bytes)
+                if decode_text(bytes, length) is .Some(name) { add_conflict(mut b.conflicts[row], name) }
+            }
+        }
+        begin += count
+    }
+}

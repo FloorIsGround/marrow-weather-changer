@@ -1,0 +1,304 @@
+namespace weather_changer
+
+priv fn draw(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, button: str) {
+    if !button.is_empty() { marrow.sim_click(s, button) }
+    provide { marrow.SimHost(s) } { on_hud_2d() }
+    marrow.sim_advance_frame(s)
+}
+
+priv fn size(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, width: i32, height: i32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = width
+        st.viewport_h = height
+    })
+}
+
+priv fn open_editor(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    assert run_command(s, "clientweather controls")
+    provide { marrow.SimHost(s) } {
+        on_client_tick()
+        assert marrow.Ui.gui_screen_id() == KEY_SCREEN.to_u32()
+    }
+    draw(s, "")
+}
+
+test "unbound defaults and invalid stored key names are inert" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    known_keys(s)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("bind_clear", "key.Keyboard.i")
+        marrow.Save.cfg_set("bind_thunder", "key.keyboard.j ")
+        marrow.Save.cfg_set("bind_rain", "key.keyboard.unknown")
+        on_client_tick()
+    }
+    for code in [12i32, 13i32, 14i32, 18i32, 44i32] { press(s, code, marrow.RAW_INPUT_ACTION_PRESS) }
+    assert local_count(s) == 0
+    assert quiet(s)
+}
+
+test "capture is scoped, cancels only the assignment, and persists by canonical name" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    known_keys(s)
+    size(s, 320, 180)
+    open_editor(s)
+    draw(s, "weather-changer:rain")
+    assert !input(s, marrow.RAW_INPUT_CHAR, 0, 65, 0)
+    assert !input(s, marrow.RAW_INPUT_SCROLL, 0, 0, 0)
+    assert !input(s, marrow.RAW_INPUT_KEY, marrow.RAW_INPUT_ACTION_REPEAT, 75, 14)
+    assert !input(s, marrow.RAW_INPUT_KEY, marrow.RAW_INPUT_ACTION_RELEASE, 75, 14)
+    assert input(s, marrow.RAW_INPUT_KEY, marrow.RAW_INPUT_ACTION_PRESS, 75, 14)
+    draw(s, "")
+    draw(s, "weather-changer:thunder")
+    assert input(s, marrow.RAW_INPUT_MOUSE_BTN, marrow.RAW_INPUT_ACTION_PRESS, 3, 4)
+    draw(s, "")
+    assert !input(s, marrow.RAW_INPUT_KEY, marrow.RAW_INPUT_ACTION_PRESS, 75, 14)
+    assert local_count(s) == 0
+    draw(s, "weather-changer:done")
+    provide { marrow.SimHost(s) } {
+        assert !marrow.Ui.gui_screen_open()
+        assert marrow.Save.cfg_get("bind_rain", "") == "key.keyboard.k"
+        assert marrow.Save.cfg_get("bind_thunder", "") == "key.mouse.4"
+    }
+    shutdown(s)
+    assert !input(s, marrow.RAW_INPUT_MOUSE_BTN, marrow.RAW_INPUT_ACTION_PRESS, 3, 4)
+    assert local_has(s, marrow.CLIENT_MSG_ACTIONBAR, "weather-changer.thunder")
+    press(s, 14, marrow.RAW_INPUT_ACTION_PRESS)
+    assert local_has(s, marrow.CLIENT_MSG_ACTIONBAR, "weather-changer.rain")
+    assert local_count(s) == 2
+    assert quiet(s)
+}
+
+test "reset, reset all and Escape affect only the selected weather bindings" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    set_up_keys(s)
+    assert run_command(s, "cweather thunder")
+    open_editor(s)
+    draw(s, "weather-changer:rain")
+    assert input(s, marrow.RAW_INPUT_KEY, marrow.RAW_INPUT_ACTION_PRESS, 256, 41)
+    draw(s, "")
+    draw(s, "weather-changer:off-reset")
+    provide { marrow.SimHost(s) } {
+        assert marrow.Save.cfg_get("bind_rain", "") == UNBOUND
+        assert marrow.Save.cfg_get("bind_off", "") == UNBOUND
+        assert marrow.Save.cfg_get("bind_thunder", "") == "key.keyboard.j"
+        assert marrow.Save.cfg_get("bind_clear", "") == "key.keyboard.i"
+    }
+    draw(s, "weather-changer:reset")
+    draw(s, "weather-changer:done")
+    provide { marrow.SimHost(s) } {
+        for row in 0u64..ROWS { assert marrow.Save.cfg_get(storage_key(row), "") == UNBOUND }
+        assert marrow.Save.cfg_get("mode", "") == "THUNDER"
+    }
+    press(s, 12, marrow.RAW_INPUT_ACTION_PRESS)
+    assert local_count(s) == 1
+    assert quiet(s)
+}
+
+test "focus loss and resize cancel assignment without changing the old binding" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    set_up_keys(s)
+    size(s, 320, 240)
+    open_editor(s)
+    draw(s, "weather-changer:clear")
+    marrow.sim_set_window_focused(s, false)
+    draw(s, "")
+    marrow.sim_set_window_focused(s, true)
+    press(s, 14, marrow.RAW_INPUT_ACTION_PRESS)
+    draw(s, "weather-changer:clear")
+    size(s, 427, 240)
+    draw(s, "")
+    press(s, 13, marrow.RAW_INPUT_ACTION_PRESS)
+    draw(s, "weather-changer:clear")
+    size(s, 640, 360)
+    press(s, 13, marrow.RAW_INPUT_ACTION_PRESS)
+    draw(s, "weather-changer:clear")
+    marrow.sim_set_window_focused(s, false)
+    press(s, 12, marrow.RAW_INPUT_ACTION_RELEASE)
+    marrow.sim_set_window_focused(s, true)
+    press(s, 14, marrow.RAW_INPUT_ACTION_PRESS)
+    provide { marrow.SimHost(s) } { assert marrow.Save.cfg_get("bind_clear", "") == "key.keyboard.i" }
+    assert quiet(s)
+}
+
+test "Mod Menu may request the editor before entering a world" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    marrow.sim_set_world_identity(s, marrow.world_identity_empty())
+    let event = marrow.ScreenLifecycleEvent {
+        kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+        screen_kind: 0
+        flags: 0
+        width: 0
+        height: 0
+        class_hash: 0
+        parent_class_hash: 0
+        target_mod_hash: marrow.channel_hash("another-mod")
+    }
+    provide { marrow.SimHost(s) } {
+        marrow.sim_set_screen_event(s, .Some(event))
+        on_screen_lifecycle()
+        assert !marrow.Ui.gui_screen_open()
+        event.target_mod_hash = marrow.channel_hash("weather-changer")
+        marrow.sim_set_screen_event(s, .Some(event))
+        on_screen_lifecycle()
+        assert marrow.Ui.gui_screen_id() == KEY_SCREEN.to_u32()
+    }
+    assert quiet(s)
+}
+
+test "input outside the native keyboard and mouse catalogs cannot bind" (seed: u64) {
+    let n = (seed % 100_000u64).to_i32() + 513
+    assert code_for(marrow.KEY_TYPE_KEYBOARD, n) == 0
+    assert code_for(marrow.KEY_TYPE_MOUSE, n) == 0
+    assert code_for(marrow.KEY_TYPE_KEYBOARD, -n) == 0
+    assert code_for(marrow.KEY_TYPE_MOUSE, -n) == 0
+    for button in 1i32..33i32 {
+        assert code_for(marrow.KEY_TYPE_KEYBOARD, button) != code_for(marrow.KEY_TYPE_MOUSE, button)
+    }
+    assert decode_text([0xf0u8, 0x9fu8, 0x92u8], 3) is .None
+    assert decode_text([0xffu8], 10) is .None
+}
+
+test "a failed key write leaves the binding active and a later edit can recover" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    known_keys(s)
+    open_editor(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.config_flush_fail = true
+    })
+    draw(s, "weather-changer:rain")
+    assert input(s, marrow.RAW_INPUT_KEY, marrow.RAW_INPUT_ACTION_PRESS, 75, 14)
+    draw(s, "")
+    provide { marrow.SimHost(s) } {
+        let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { assert false; return }
+        defer marrow.state_release(move lease)
+        assert lease.value.editor.save_failed
+        assert lease.value.bindings.codes[2] == 14
+    }
+    draw(s, "weather-changer:off")
+    assert input(s, marrow.RAW_INPUT_KEY, marrow.RAW_INPUT_ACTION_PRESS, 79, 18)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.config_flush_fail = false
+        st.time_ns += 2_000_000_000u64
+    })
+    draw(s, "")
+    provide { marrow.SimHost(s) } {
+        let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { assert false; return }
+        defer marrow.state_release(move lease)
+        assert !lease.value.editor.save_failed && !lease.value.flush_pending
+        assert marrow.Save.cfg_get("bind_off", "") == "key.keyboard.o"
+        assert marrow.Save.cfg_get("bind_rain", "") == "key.keyboard.k"
+    }
+    assert quiet(s)
+}
+
+test "a future config does not permit writes through the key page" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    set_up_keys(s)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("version", "5.0.0")
+        on_config_reload()
+    }
+    open_editor(s)
+    draw(s, "weather-changer:reset")
+    draw(s, "weather-changer:rain")
+    assert !input(s, marrow.RAW_INPUT_KEY, marrow.RAW_INPUT_ACTION_PRESS, 79, 18)
+    provide { marrow.SimHost(s) } {
+        assert marrow.Save.cfg_get("bind_rain", "") == "key.keyboard.k"
+        assert marrow.Save.cfg_get("version", "") == "5.0.0"
+    }
+    assert quiet(s)
+}
+
+test "all six duplicate pairs choose the observed action once" {
+    for (higher, lower, choice) in [(3u64, 2u64, Mode.Thunder), (3u64, 0u64, Mode.Thunder),
+                                     (3u64, 1u64, Mode.Thunder), (2u64, 1u64, Mode.Rain),
+                                     (2u64, 0u64, Mode.Rain), (0u64, 1u64, Mode.Clear)] {
+        let keys = Bindings {}
+        keys.codes[higher] = 15
+        keys.codes[lower] = 15
+        assert bound_mode(keys, 15) == .Some(choice)
+        assert bound_mode(keys, 0) is .None
+    }
+}
+
+priv layer CheckedLayout: marrow.Ui needs { marrow.Ui } {
+    fn sense_ex(id: str, role: marrow.UiRole, label: str, value: f32, checked: bool,
+                enabled: bool, r: marrow.Rect) -> marrow.Interaction {
+        let (w, h) = marrow.Ui.viewport()
+        assert r.x >= 10.0f32 && r.x + r.w <= w - 10.0f32
+        assert r.y >= 0.0f32 && r.y + r.h <= h
+        assert r.h == 20.0f32 && r.w >= 50.0f32
+        marrow.Ui.sense_ex(id, role, label, value, checked, enabled, r)
+    }
+    fn glyph_run(id: str, content: str, x: f32, y: f32, font_page: u8, scale: f32, rgba: u32, flags: u8) {
+        let (w, h) = marrow.Ui.viewport()
+        assert x >= 0.0f32 && x + marrow.Ui.measure_text(content, font_page, scale, flags) <= w
+        assert y >= 0.0f32 && y + 9.0f32 <= h
+        marrow.Ui.glyph_run(id, content, x, y, font_page, scale, rgba, flags)
+    }
+    ..
+}
+
+test "buttons and captions fit compact and standard views" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    set_up_keys(s)
+    open_editor(s)
+    for (w, h) in [(320i32, 180i32), (320i32, 240i32), (427i32, 240i32), (640i32, 360i32)] {
+        size(s, w, h)
+        provide { marrow.SimHost(s), CheckedLayout } {
+            on_hud_2d()
+            marrow.sim_advance_frame(s)
+            marrow.sim_click(s, "weather-changer:thunder")
+            on_hud_2d()
+            marrow.sim_advance_frame(s)
+            on_hud_2d()
+            marrow.sim_advance_frame(s)
+        }
+    }
+}
+
+test "a config reload while the key editor is open invalidates stale assignments without a world tick" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    set_up_keys(s)
+    open_editor(s)
+    draw(s, "weather-changer:rain")
+    marrow.sim_set_world_identity(s, marrow.world_identity_empty())
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("version", "2.0.0")
+        on_config_reload()
+    }
+    press(s, 13, marrow.RAW_INPUT_ACTION_PRESS)
+    draw(s, "weather-changer:reset")
+    provide { marrow.SimHost(s) } {
+        assert marrow.Save.cfg_get("bind_rain", "") == "key.keyboard.k"
+        assert marrow.Save.cfg_get("bind_clear", "") == "key.keyboard.i"
+        assert marrow.Save.cfg_get("version", "") == "2.0.0"
+        marrow.Save.cfg_set("version", CONFIG_VERSION)
+        on_config_reload()
+    }
+    draw(s, "")
+    draw(s, "weather-changer:rain-reset")
+    provide { marrow.SimHost(s) } {
+        assert marrow.Save.cfg_get("bind_rain", "") == UNBOUND
+        assert marrow.Save.cfg_get("bind_clear", "") == "key.keyboard.i"
+    }
+    assert quiet(s)
+}

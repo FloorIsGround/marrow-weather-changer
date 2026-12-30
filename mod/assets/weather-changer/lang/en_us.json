@@ -1,0 +1,20 @@
+{
+  "key.category.weather-changer.main": "Weather Changer",
+  "key.weather-changer.clear": "Local Weather: Clear",
+  "key.weather-changer.off": "Local Weather: Off",
+  "key.weather-changer.rain": "Local Weather: Rain",
+  "key.weather-changer.thunder": "Local Weather: Thunder",
+  "weather-changer.clear": "Local weather set to Clear.",
+  "weather-changer.off": "Local weather set to Off.",
+  "weather-changer.rain": "Local weather set to Rain.",
+  "weather-changer.thunder": "Local weather set to Thunder.",
+  "weather-changer.timer.on": "Weather timer enabled.",
+  "weather-changer.timer.off": "Weather timer disabled.",
+  "weather-changer.unavailable": "Weather Changer could not apply the local weather.",
+  "weather-changer.controls.prompt": "Press a key or mouse button. Esc to unbind.",
+  "weather-changer.controls.failed": "Cannot open Weather Changer controls.",
+  "weather-changer.controls.unknown": "Unknown key. Try another or press Esc.",
+  "weather-changer.controls.version": "Unknown config version. Keys are read-only.",
+  "weather-changer.controls.conflict": "Also used for",
+  "weather-changer.controls.save": "Couldn't save keys. Changes may be temporary."
+}

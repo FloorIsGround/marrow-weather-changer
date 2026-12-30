@@ -1,0 +1,131 @@
+namespace weather_changer
+
+test "both command roots select the same four states and session timer" {
+    for root in ["clientweather", "cweather"] {
+        assert parse_command("${root} clear") == .Choose { mode: .Clear }
+        assert parse_command("${root} off") == .Choose { mode: .Off }
+        assert parse_command("${root} rain") == .Choose { mode: .Rain }
+        assert parse_command("${root} thunder") == .Choose { mode: .Thunder }
+        assert parse_command("${root} toggleTimer") == .Timer
+        assert parse_command("${root} controls") == .Controls
+        assert parse_command("${root}   thunder   ") == .Choose { mode: .Thunder }
+        assert parse_command("${root} rain ") == .Choose { mode: .Rain }
+    }
+}
+
+test "foreign roots and double slashes pass through" {
+    for line in ["", "c", "clientweathe", "cweather2 off", "clientweathered rain",
+                 "/clientweather rain", "weather thunder", "say cweather rain",
+                 "minecraft:weather clear", "cweather:foo rain", "clientweather☂", "雨"] {
+        assert parse_command(line) == .Pass
+    }
+}
+
+test "unrecognized input under owned roots stays local" {
+    for root in ["clientweather", "cweather"] {
+        for tail in ["", " ", "  rain now", " snow", " Rain", " clear 10", " toggletimer",
+                     " rain\nweather clear", " \tthunder", " rain\u{0}", " ☂", "\toff"] {
+            assert parse_command("${root}${tail}") == .Usage
+        }
+    }
+}
+
+test "arbitrary unknown suffixes cannot select weather" (seed: u64, mut t: std.Tape) {
+    let root = if seed % 2 == 0 { "cweather" } else { "clientweather" }
+    let suffix = " ."
+    let count = 1u64 + t.pick(350u64)
+    for _ in 0u64..count {
+        let part = match t.pick(6u64) {
+            0 => "\t", 1 => "☁", 2 => "/", 3 => ".", 4 => " ", _ => "🌧",
+        }
+        suffix.push(part)
+    }
+    assert parse_command("${root}rain${suffix}") == .Pass
+    assert parse_command("${root} thunder${suffix}") == .Usage
+}
+
+test "configuration round trips and rejects other names" {
+    for mode in [Mode.Off, Mode.Clear, Mode.Rain, Mode.Thunder] {
+        assert config_mode(mode_name(mode)) == .Some(mode)
+    }
+    for text in ["NONE", "clear", "thunder", "OFF ", "RAIN\n", "  ", "", "⛈", "0"] {
+        assert config_mode(text) is .None
+    }
+}
+
+test "render levels inherit both server components only when off" {
+    assert levels(.Off) == (-1.0f32, -1.0f32)
+    assert levels(.Clear) == (0.0f32, 0.0f32)
+    assert levels(.Rain) == (1.0f32, 0.0f32)
+    assert levels(.Thunder) == (1.0f32, 1.0f32)
+}
+
+test "dynamic weather probability buckets" {
+    let dry = 0u64
+    let start_rain = 0u64
+    let start_thunder = 0u64
+    let worse = 0u64
+    let better = 0u64
+    let ease = 0u64
+    for roll in 0u64..100u64 {
+        match forecast(.Clear, roll) {
+            .Clear => dry += 1,
+            .Rain => start_rain += 1,
+            .Thunder => start_thunder += 1,
+            .Off => assert false,
+        }
+        if forecast(.Rain, roll) == .Thunder { worse += 1 }
+        if forecast(.Rain, roll) == .Clear { better += 1 }
+        if forecast(.Thunder, roll) == .Rain { ease += 1 }
+    }
+    assert dry == 25 && start_rain == 50 && start_thunder == 25
+    assert worse == 5 && better == 15 && ease == 15
+}
+
+test "clock phases survive late activation and switching modes" {
+    let long = 28u64 * MINUTE
+    let short = 21u64 * MINUTE
+    let late = 56u64 * MINUTE - 16_000_000_000u64
+    assert next_check(late, .Off, long) == 56u64 * MINUTE
+    assert next_check(late, .Clear, long) == 56u64 * MINUTE
+    assert next_check(56u64 * MINUTE, .Off, long) == 84u64 * MINUTE
+    assert next_check(long, .Rain, long) == 29u64 * MINUTE
+    assert next_check(35u64 * MINUTE, .Thunder, long) == 37u64 * MINUTE
+    assert next_check(51u64 * MINUTE, .Clear, long) == 56u64 * MINUTE
+    assert next_check(0u64, .Clear, short) == short
+    assert next_check(short, .Rain, short) == 23u64 * MINUTE
+    assert next_check(23u64 * MINUTE, .Clear, short) == 42u64 * MINUTE
+}
+
+test "dry periods vary by launch and include both observed lengths" {
+    let shortest = false
+    let longest = false
+    for seed in 0u64..1024u64 {
+        let rng = std.rand.seeded(seed)
+        let period = dry_interval(mut rng)
+        assert period % MINUTE == 0
+        assert period / MINUTE >= MIN_DRY_MINUTES && period / MINUTE <= MAX_DRY_MINUTES
+        if period == 20u64 * MINUTE { shortest = true }
+        if period == 28u64 * MINUTE { longest = true }
+    }
+    assert shortest && longest
+}
+
+test "timer deadlines are strictly ahead except at saturated uptime" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let dry = dry_interval(mut rng)
+    for mode in [Mode.Off, Mode.Clear, Mode.Rain, Mode.Thunder] {
+        let wet = mode == .Rain || mode == .Thunder
+        let limit = if wet { 2u64 * MINUTE } else { dry }
+        for _ in 0u64..64u64 {
+            let now = rng.below(std.u64.MAX)
+            let next = next_check(now, mode, dry)
+            assert next > now && next - now <= limit
+            if next != std.u64.MAX {
+                if wet { assert next % limit == MINUTE } else { assert next % limit == 0 }
+            }
+        }
+        assert next_check(std.u64.MAX - 1u64, mode, dry) == std.u64.MAX
+        assert next_check(std.u64.MAX, mode, dry) == std.u64.MAX
+    }
+}

@@ -1,0 +1,17 @@
+Weather Changer for Marrow
+SPDX-License-Identifier: MIT
+Copyright (c) 2026 FloorIsGround and contributors
+
+This project is an independent clean-room Blood mod for Marrow and
+Minecraft 26.4.1, inspired by client-side weather changer mods. It uses
+Marrow's per-client sky override, local client commands, an in-game key
+editor, and a client .bcfg preference file.
+
+No third-party code, icons, textures, audio, or game binaries are bundled.
+Minecraft is a separate requirement. This project is independent and is not
+affiliated with or endorsed by any upstream mod authors, MarrowMC, Mojang
+Studios, or Microsoft.
+
+Licensed under the MIT License; see LICENSE. Full source, tests, and build
+instructions are available at
+https://github.com/FloorIsGround/marrow-weather-changer

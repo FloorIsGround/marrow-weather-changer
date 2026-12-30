@@ -1,0 +1,200 @@
+namespace weather_changer
+
+// The host drops our render slot on disconnect. Keep only the connection
+// epoch, never an address, player identifier, world identifier or saved sky.
+priv struct Client {
+    epoch: u64 = 0
+    mode: Mode = .Off
+    reload: bool = true
+    ready: bool = false
+    writable: bool = true
+    due: u64 = 0
+    dry_period: u64 = 0
+    bindings: Bindings = Bindings {}
+    editor: Editor = Editor {}
+    next_flush: u64 = 0
+    flush_pending: bool = false
+    rng: std.rand.Rng
+}
+
+priv fn new_client() -> Client { Client { rng: std.rand.seeded(0u64) } }
+
+priv fn message(text: str, target: u8) needs { marrow.Ui, marrow.Core } {
+    if !marrow.Ui.add_client_message(text, target | marrow.MSG_FLAG_JSON) {
+        marrow.Core.log(.Warn, "Could not display a local Weather Changer message.")
+    }
+}
+
+priv fn confirmation(mode: Mode) -> str {
+    match mode {
+        .Off => "{\"translate\":\"weather-changer.off\",\"fallback\":\"Local weather set to Off.\"}",
+        .Clear => "{\"translate\":\"weather-changer.clear\",\"fallback\":\"Local weather set to Clear.\"}",
+        .Rain => "{\"translate\":\"weather-changer.rain\",\"fallback\":\"Local weather set to Rain.\"}",
+        .Thunder => "{\"translate\":\"weather-changer.thunder\",\"fallback\":\"Local weather set to Thunder.\"}",
+    }
+}
+
+priv fn unavailable() needs { marrow.Core, marrow.Ui } {
+    marrow.Core.log(.Error, "Local weather override unavailable. No server command was issued.")
+    message("{\"translate\":\"weather-changer.unavailable\",\"fallback\":\"Weather Changer could not apply the local weather.\",\"color\":\"red\"}", marrow.CLIENT_MSG_SYSTEM)
+}
+
+// Negative time always delegates to the normal clock. A rejected render
+// operation must not change the stored choice or confirm a nonexistent change.
+priv fn present(mut c: Client, mode: Mode) -> bool needs { marrow.Gpu, marrow.Core, marrow.Ui } {
+    let (rain, thunder) = levels(mode)
+    if !marrow.Gpu.set_sky_override(marrow.SKY_OVERRIDE_TIME_INHERIT, rain, thunder) {
+        c.ready = false
+        c.due = 0
+        unavailable()
+        return false
+    }
+    c.ready = true
+    c.mode = mode
+    if c.due != 0 { c.due = next_check(marrow.Core.wall_time_ns(), mode, c.dry_period) }
+    true
+}
+
+priv fn remember(c: Client) needs { marrow.Save } {
+    if !c.writable { return }
+    marrow.Save.cfg_set("mode", mode_name(c.mode))
+    marrow.Save.cfg_set("version", CONFIG_VERSION)
+}
+
+// Load at the first playable tick, on rejoin and after a configuration reload.
+// Do not refresh the override each frame or steal precedence from other mods.
+priv fn connect(mut c: Client) -> bool needs { marrow.Input, marrow.Core, marrow.WorldRead, marrow.Gpu, marrow.Ui, marrow.Save } {
+    let world = marrow.WorldRead.world_identity()
+    if world.world_epoch == 0 || !marrow.world_identity_is_connected(world) {
+        c.editor.pending = false
+        c.epoch = 0
+        c.ready = false
+        return false
+    }
+    if c.epoch == world.world_epoch && !c.reload { return true }
+    let joining = c.epoch != world.world_epoch
+    c.epoch = world.world_epoch
+    c.reload = false
+    let version = marrow.Save.cfg_get("version", "")
+    let stored = marrow.Save.cfg_get("mode", "")
+    load_keys(mut c, version)
+    let selected = config_mode(stored)
+    if !c.writable || (selected is .None && !stored.is_empty()) {
+        marrow.Core.log(.Warn, "Unrecognized Weather Changer preference. Following the server.")
+    }
+    let mode: Mode = if c.writable { selected ?? .Off } else { .Off }
+    if !c.ready || joining || mode != c.mode {
+        if !present(mut c, mode) { return false }
+        if joining { marrow.Core.log(.Info, "Local weather ready: ${mode_name(mode)}") }
+    }
+    if stored.is_empty() && version.is_empty() { remember(c) }
+    true
+}
+
+priv fn select_mode(mut c: Client, mode: Mode) -> bool needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Save } {
+    if !present(mut c, mode) { return false }
+    // An explicit Off also repairs a malformed preference that already
+    // fell back to Off. The host coalesces unchanged config values.
+    remember(c)
+    true
+}
+
+priv fn toggle_timer(mut c: Client) needs { marrow.Core, marrow.Ui } {
+    if c.due != 0 {
+        c.due = 0
+        message("{\"translate\":\"weather-changer.timer.off\",\"fallback\":\"Weather timer disabled.\"}", marrow.CLIENT_MSG_SYSTEM)
+    } else if c.ready {
+        let now = marrow.Core.wall_time_ns()
+        if c.dry_period == 0 {
+            c.rng = std.rand.seeded(now ^ marrow.Core.monotonic_ns())
+            c.dry_period = dry_interval(mut c.rng)
+        }
+        c.due = next_check(now, c.mode, c.dry_period)
+        message("{\"translate\":\"weather-changer.timer.on\",\"fallback\":\"Weather timer enabled.\"}", marrow.CLIENT_MSG_SYSTEM)
+    } else {
+        unavailable()
+    }
+}
+
+priv fn tick(mut c: Client) needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Gpu, marrow.Save, marrow.WorldRead } {
+    if !connect(mut c) { return }
+    if c.editor.pending && !marrow.Ui.gui_screen_open() {
+        open_controls(mut c)
+    }
+    if c.due == 0 { return }
+    let now = marrow.Core.wall_time_ns()
+    if now < c.due { return }
+    // Do not replay missed rolls after a long pause or connection change.
+    if now == std.u64.MAX { c.due = 0; return }
+    let mode = forecast(c.mode, c.rng.below(100u64))
+    if mode == c.mode { c.due = next_check(now, mode, c.dry_period); return }
+    let _ = select_mode(mut c, mode)
+}
+
+/// Consume player commands before any work that may be denied or busy.
+pub fn on_client_command() needs { marrow.Input, marrow.Core, marrow.Ui, marrow.Gpu, marrow.Save, marrow.WorldRead } {
+    let line = marrow.Core.command_text()
+    let action = parse_command(line)
+    if action is .Pass { return }
+    marrow.Core.cancel_event()
+    if action is .Usage { usage_error(line); return }
+    let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { unavailable(); return }
+    defer marrow.state_release(move lease)
+    if !connect(mut lease.value) {
+        if lease.value.epoch == 0 { unavailable() }
+        return
+    }
+    match action {
+        .Choose { mode } => {
+            if select_mode(mut lease.value, mode) { message(confirmation(mode), marrow.CLIENT_MSG_SYSTEM) }
+        },
+        .Timer => toggle_timer(mut lease.value),
+        .Controls => lease.value.editor.pending = true,
+        _ => {},
+    }
+}
+
+/// Restore a cleared slot once on connection. Only a running timer needs
+/// a clock read. Actual key handling is event driven.
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Gpu, marrow.Save, marrow.WorldRead } {
+    let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { return }
+    defer marrow.state_release(move lease)
+    tick(mut lease.value)
+}
+
+/// Listen only to individual button-down edges. Key repeats, text input,
+/// inactive windows and other menus cannot change the weather.
+pub fn on_input() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Gpu, marrow.Save, marrow.WorldRead } {
+    let .Some(event) = marrow.Input.raw_event() else { return }
+    if marrow.Ui.gui_screen_open() {
+        if marrow.Ui.gui_screen_id() != KEY_SCREEN.to_u32() { return }
+        let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { return }
+        defer marrow.state_release(move lease)
+        capture(mut lease.value, event)
+        return
+    }
+    let code = pressed_code(event)
+    if code == 0 || !marrow.Input.window_focused() || marrow.Input.key_down(marrow.KEY_F3) { return }
+    let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { return }
+    defer marrow.state_release(move lease)
+    if !connect(mut lease.value) { return }
+    if bound_mode(lease.value.bindings, code) is .Some(choice) {
+        if select_mode(mut lease.value, choice) { message(confirmation(choice), marrow.CLIENT_MSG_ACTIONBAR) }
+    }
+}
+
+/// A key editor on the title screen may not get a world tick. Stop any
+/// assignment immediately and check the schema again before its next draw.
+pub fn on_config_reload() needs { marrow.Core } {
+    let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { return }
+    defer marrow.state_release(move lease)
+    lease.value.reload = true
+    lease.value.editor.listening = ROWS
+    lease.value.editor.unsupported = false
+    lease.value.editor.refresh = true
+}
+
+/// The runtime clears the per-mod sky slot on unload and shutdown.
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_client<Client>()
+}

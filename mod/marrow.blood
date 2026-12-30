@@ -1,0 +1,26 @@
+Mod {
+    id: "weather-changer"
+    name: "Weather Changer"
+    version: "0.1.0"
+    description: "Choose clear skies, rain or thunder locally without affecting the server. Set keys with /cweather controls."
+    authors: ["FloorIsGround"]
+    license: "MIT"
+    repo: "https://github.com/FloorIsGround/marrow-weather-changer"
+    sdk: "^0.3.26"
+    mc: ["26.4.1"]
+    side: .Client
+    caps: [.Render, .Assets, .Input, .Hud, .Save, .WorldRead]
+    hooks: [.ClientTick, .ClientCommand, .Input, .ScreenLifecycle, .Hud2d, .ConfigReload, .Shutdown]
+    has_config_screen: true
+    client_config: ["mode", "version", "bind_clear", "bind_off", "bind_rain", "bind_thunder"]
+    commands: [
+        Command {
+            name: "clientweather"
+            aliases: ["cweather"]
+            side: .Client
+            perm_level: 0
+            children: ["clear", "off", "rain", "thunder", "toggleTimer", "controls"]
+        },
+    ]
+    deps: []
+}

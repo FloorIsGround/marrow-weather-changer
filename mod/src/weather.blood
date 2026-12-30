@@ -1,0 +1,111 @@
+namespace weather_changer
+
+// The preference is independent of the server's rain level and time.
+@derive(Copy, Eq)
+priv enum Mode { Off, Clear, Rain, Thunder }
+
+@derive(Copy, Eq)
+priv enum Request {
+    Pass
+    Usage
+    Timer
+    Controls
+    Choose { mode: Mode }
+}
+
+priv const CONFIG_VERSION: str = "1.0.0"
+
+@budget(max_heap_allocs: 0)
+priv fn config_mode(text: str) -> Option<Mode> {
+    match text {
+        "OFF" => .Some(.Off),
+        "CLEAR" => .Some(.Clear),
+        "RAIN" => .Some(.Rain),
+        "THUNDER" => .Some(.Thunder),
+        _ => .None,
+    }
+}
+
+priv fn mode_name(mode: Mode) -> str {
+    match mode {
+        .Off => "OFF",
+        .Clear => "CLEAR",
+        .Rain => "RAIN",
+        .Thunder => "THUNDER",
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn levels(mode: Mode) -> (f32, f32) {
+    match mode {
+        .Off => (-1.0f32, -1.0f32),
+        .Clear => (0.0f32, 0.0f32),
+        .Rain => (1.0f32, 0.0f32),
+        .Thunder => (1.0f32, 1.0f32),
+    }
+}
+
+// Marrow already removed exactly one slash. Only take ownership of these
+// two whole roots, including malformed arguments. Never rewrite other input.
+@budget(max_heap_allocs: 0)
+priv fn parse_command(line: str) -> Request {
+    let end: u64 = if line.starts_with("clientweather") { 13u64 }
+        else if line.starts_with("cweather") { 8u64 }
+        else { return .Pass }
+    if line.len() == end { return .Usage }
+    let bytes: [u8] = line
+    if bytes[end] != ' ' {
+        if bytes[end] < ' ' { return .Usage }
+        return .Pass
+    }
+    // Vanilla chat folds repeated spaces and strips trailing spaces.
+    let start = end + 1u64
+    let last = line.len()
+    while start < last && bytes[start] == ' ' { start += 1 }
+    while last > start && bytes[last - 1u64] == ' ' { last -= 1 }
+    match line[start..last] {
+        "off" => .Choose { mode: .Off },
+        "clear" => .Choose { mode: .Clear },
+        "rain" => .Choose { mode: .Rain },
+        "thunder" => .Choose { mode: .Thunder },
+        "toggleTimer" => .Timer,
+        "controls" => .Controls,
+        _ => .Usage,
+    }
+}
+
+// One sample from 100 equally likely buckets. A dry spell may turn to
+// rain or thunder. Wet periods can improve or progress by one step.
+@budget(max_heap_allocs: 0)
+priv fn forecast(mode: Mode, roll: u64) -> Mode {
+    match mode {
+        .Clear | .Off => if roll < 50 { .Rain } else if roll < 75 { .Thunder } else { mode },
+        .Rain => if roll < 5 { .Thunder } else if roll < 20 { .Clear } else { .Rain },
+        .Thunder => if roll < 15 { .Rain } else { .Thunder },
+    }
+}
+
+// Measure from the loader's monotonic startup clock. Dry intervals vary
+// between sessions and stay consistent within a session.
+priv const MINUTE: u64 = 60_000_000_000
+priv const MIN_DRY_MINUTES: u64 = 20
+priv const MAX_DRY_MINUTES: u64 = 28
+
+@budget(max_heap_allocs: 0)
+priv fn dry_interval(mut rng: std.rand.Rng) -> u64 {
+    let span = MAX_DRY_MINUTES - MIN_DRY_MINUTES + 1u64
+    (MIN_DRY_MINUTES + rng.below(span)) * MINUTE
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_check(now: u64, mode: Mode, dry_period: u64) -> u64 {
+    let delay = match mode {
+        .Off | .Clear => dry_period - now % dry_period,
+        .Rain | .Thunder => {
+            let phase = now % (2u64 * MINUTE)
+            if phase < MINUTE { MINUTE - phase } else { 3u64 * MINUTE - phase }
+        },
+    }
+    if now > std.u64.MAX - delay { return std.u64.MAX }
+    now + delay
+}

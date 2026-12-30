@@ -1,0 +1,529 @@
+namespace weather_changer
+
+priv fn join_game(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, epoch: u64, dim: i32) {
+    let world = marrow.world_identity_empty()
+    world.world_id[0] = 1u8
+    world.source = marrow.WORLD_SOURCE_REMOTE_VANILLA
+    world.world_epoch = epoch
+    world.dim_epoch = if dim == 0 { 1u64 } else { 2u64 }
+    world.dim = dim
+    marrow.sim_set_world_identity(s, world)
+}
+
+priv fn fixture() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s = marrow.sim_new()
+    marrow.sim_set_active_state_domain(s, marrow.STATE_DOMAIN_CLIENT)
+    marrow.sim_set_mod_slot_id(s, 0, "weather-changer")
+    join_game(s, 1, 0)
+    s
+}
+
+priv fn run_command(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, line: str) -> bool {
+    marrow.sim_set_command_text(s, line)
+    marrow.sim_set_event_cancelled(s, false)
+    provide { marrow.SimHost(s) } { on_client_command() }
+    marrow.sim_event_cancelled(s)
+}
+
+priv fn known_keys(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let entries = Vec.new<marrow.SimKnownKeyEntry>()
+        for (name, label, code) in [("key.keyboard.i", "I", 12i32), ("key.keyboard.o", "O", 18i32),
+                                    ("key.keyboard.k", "K", 14i32), ("key.keyboard.j", "J", 13i32),
+                                    ("key.mouse.4", "Button 4", -4i32)] {
+            entries.push(marrow.SimKnownKeyEntry {
+                info: marrow.KnownKeyInfo {
+                    name_hash: marrow.channel_hash(name)
+                    code: if code < 0 { -code } else { code }
+                    key_type: if code < 0 { marrow.KEY_TYPE_MOUSE } else { marrow.KEY_TYPE_KEYBOARD }
+                    flags: 0
+                }
+                name: name.clone()
+                display_name: label.clone()
+            })
+        }
+        marrow.sim_set_known_keys(mut st, move entries)
+    })
+}
+
+priv fn set_up_keys(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    known_keys(s)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("bind_clear", "key.keyboard.i")
+        marrow.Save.cfg_set("bind_off", "key.keyboard.o")
+        marrow.Save.cfg_set("bind_rain", "key.keyboard.k")
+        marrow.Save.cfg_set("bind_thunder", "key.keyboard.j")
+        on_client_tick()
+    }
+}
+
+priv fn input(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, kind: u8, action: u8, glfw: i32, native: i32) -> bool {
+    let ev = marrow.raw_input_event_empty()
+    ev.kind = kind
+    ev.action = action
+    ev.code = glfw
+    ev.native_code = native
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        marrow.sim_set_raw_input_event(mut st, .Some(ev))
+    })
+    marrow.sim_set_event_cancelled(s, false)
+    provide { marrow.SimHost(s) } { on_input() }
+    marrow.sim_advance_frame(s)
+    marrow.sim_event_cancelled(s)
+}
+
+priv fn press(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, code: i32, action: u8) {
+    assert !input(s, marrow.RAW_INPUT_KEY, action, code + 61i32, code)
+}
+
+priv fn local_count(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| {
+        st.local_messages.len()
+    })
+}
+
+priv fn local_has(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, kind: u8, part: str) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| {
+        let len = st.local_messages.len()
+        len > 0 && st.local_messages[len - 1].kind == (kind | marrow.MSG_FLAG_JSON)
+            && st.local_messages[len - 1].text.contains(part)
+    })
+}
+
+priv fn quiet(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| {
+        st.commands.is_empty() && st.sent.is_empty()
+    })
+}
+
+priv fn shutdown(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } { on_shutdown() }
+}
+
+test "all modes are local and preserve actual world weather and time" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    let info = marrow.world_info_empty()
+    info.day_time = 18721
+    info.game_time = 100001
+    info.rain = 0.7f32
+    info.thunder = 0.32f32
+    marrow.sim_set_world_info(s, 0, info)
+    for root in ["clientweather", "cweather"] {
+        for (name, mode) in [("rain", Mode.Rain), ("thunder", Mode.Thunder), ("clear", Mode.Clear), ("off", Mode.Off)] {
+            assert run_command(s, "${root} ${name}")
+            let (rain, thunder) = levels(mode)
+            assert marrow.sim_sky_override(s) == (-1i64, rain, thunder)
+            assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "weather-changer.${name}")
+            provide { marrow.SimHost(s) } {
+                assert marrow.Save.cfg_get("mode", "") == mode_name(mode)
+                assert marrow.Save.cfg_get("version", "") == CONFIG_VERSION
+                let actual = marrow.WorldRead.world_info(0) ?? marrow.world_info_empty()
+                assert actual.day_time == info.day_time && actual.game_time == info.game_time
+                assert actual.rain == info.rain && actual.thunder == info.thunder
+            }
+        }
+    }
+    assert local_count(s) == 8
+    assert quiet(s)
+}
+
+test "foreign commands pass and errors under both owned roots never leave the client" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    assert run_command(s, "cweather rain")
+    for text in ["weather rain", "minecraft:weather clear", "cweatherx", "clientweathers", "say Hello"] {
+        assert !run_command(s, text)
+    }
+    assert local_count(s) == 1
+    for text in ["clientweather", "cweather thunder 100", "clientweather rain\nweather rain", "cweather ☁"] {
+        assert run_command(s, text)
+        assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "command.context.here")
+    }
+    assert marrow.sim_sky_override(s) == (-1i64, 1.0f32, 0.0f32)
+    assert quiet(s)
+}
+
+test "game key edges use the action bar once and never cycle" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    set_up_keys(s)
+    let count = 0u64
+    for (name, mode, code) in [("thunder", Mode.Thunder, 13i32), ("rain", Mode.Rain, 14i32),
+                             ("clear", Mode.Clear, 12i32), ("off", Mode.Off, 18i32)] {
+        for _ in 0u64..2u64 {
+            press(s, code, marrow.RAW_INPUT_ACTION_PRESS)
+            press(s, code, marrow.RAW_INPUT_ACTION_REPEAT)
+            press(s, code, marrow.RAW_INPUT_ACTION_RELEASE)
+            count += 1
+            let (rain, thunder) = levels(mode)
+            assert marrow.sim_sky_override(s) == (-1i64, rain, thunder)
+            assert local_count(s) == count
+            assert local_has(s, marrow.CLIENT_MSG_ACTIONBAR, "weather-changer.${name}")
+        }
+    }
+    assert quiet(s)
+}
+
+test "no control effect in a screen, without focus or disconnected" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    set_up_keys(s)
+    marrow.sim_set_gui_screen(s, true, 8)
+    press(s, 14, marrow.RAW_INPUT_ACTION_PRESS)
+    press(s, 14, marrow.RAW_INPUT_ACTION_RELEASE)
+    marrow.sim_set_gui_screen(s, false, 0)
+    marrow.sim_set_window_focused(s, false)
+    press(s, 13, marrow.RAW_INPUT_ACTION_PRESS)
+    press(s, 13, marrow.RAW_INPUT_ACTION_RELEASE)
+    marrow.sim_set_window_focused(s, true)
+    marrow.sim_set_world_identity(s, marrow.world_identity_empty())
+    press(s, 12, marrow.RAW_INPUT_ACTION_PRESS)
+    assert local_count(s) == 0
+    assert run_command(s, "clientweather thunder")
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "weather-changer.unavailable")
+    assert marrow.sim_sky_override(s) == (-1i64, -1.0f32, -1.0f32)
+    assert quiet(s)
+}
+
+test "override follows client rejoin, config reload and a fresh state" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    assert run_command(s, "cweather rain")
+    join_game(s, 1, -1)
+    provide { marrow.SimHost(s) } { on_client_tick() }
+    assert marrow.sim_sky_override(s) == (-1i64, 1.0f32, 0.0f32)
+    marrow.sim_clear_sky_override(s)
+    marrow.sim_set_world_identity(s, marrow.world_identity_empty())
+    provide { marrow.SimHost(s) } { on_client_tick() }
+    assert marrow.sim_sky_override(s) == (-1i64, -1.0f32, -1.0f32)
+    join_game(s, 2, 0)
+    provide { marrow.SimHost(s) } { on_client_tick() }
+    assert marrow.sim_sky_override(s) == (-1i64, 1.0f32, 0.0f32)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("mode", "THUNDER")
+        on_config_reload()
+        on_client_tick()
+        on_shutdown()
+    }
+    marrow.sim_clear_sky_override(s)
+    provide { marrow.SimHost(s) } { on_client_tick() }
+    assert marrow.sim_sky_override(s) == (-1i64, 1.0f32, 1.0f32)
+    assert local_count(s) == 1
+}
+
+test "off and idle ticks respect another mod's render slot including its time" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    marrow.sim_set_active_mod_slot(s, 1)
+    provide { marrow.SimHost(s) } { assert marrow.Gpu.set_sky_override(12222, 0.5f32, 0.125f32) }
+    marrow.sim_set_active_mod_slot(s, 0)
+    assert run_command(s, "cweather thunder")
+    assert marrow.sim_sky_override(s) == (12222i64, 1.0f32, 1.0f32)
+    marrow.sim_set_active_mod_slot(s, 1)
+    provide { marrow.SimHost(s) } { assert marrow.Gpu.set_sky_override(16777, 0.25f32, 0.0f32) }
+    marrow.sim_set_active_mod_slot(s, 0)
+    provide { marrow.SimHost(s) } {
+        for _ in 0u64..40u64 { on_client_tick() }
+    }
+    assert marrow.sim_sky_override(s) == (16777i64, 0.25f32, 0.0f32)
+    assert run_command(s, "clientweather off")
+    assert marrow.sim_sky_override(s) == (16777i64, 0.25f32, 0.0f32)
+    assert quiet(s)
+}
+
+test "malformed modes release the slot and future config versions are preserved" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    assert run_command(s, "cweather thunder")
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("mode", "RAIN\nCLEAR")
+        on_config_reload()
+        on_client_tick()
+    }
+    assert marrow.sim_sky_override(s) == (-1i64, -1.0f32, -1.0f32)
+    assert run_command(s, "cweather off")
+    provide { marrow.SimHost(s) } {
+        assert marrow.Save.cfg_get("mode", "") == "OFF"
+        marrow.Save.cfg_set("version", "2.0.0")
+        marrow.Save.cfg_set("mode", "RAIN")
+        on_config_reload()
+        on_client_tick()
+    }
+    assert marrow.sim_sky_override(s) == (-1i64, -1.0f32, -1.0f32)
+    assert run_command(s, "clientweather clear")
+    provide { marrow.SimHost(s) } {
+        assert marrow.Save.cfg_get("version", "") == "2.0.0"
+        assert marrow.Save.cfg_get("mode", "") == "RAIN"
+    }
+}
+
+priv layer RefusedSky: marrow.Gpu needs { marrow.Gpu } {
+    fn set_sky_override(_day: i64, _rain: f32, _thunder: f32) -> bool { false }
+    ..
+}
+
+test "unavailable renderer cannot produce a success message or a stale preference" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    assert run_command(s, "clientweather clear")
+    marrow.sim_set_command_text(s, "cweather thunder")
+    marrow.sim_set_event_cancelled(s, false)
+    provide { marrow.SimHost(s), RefusedSky } { on_client_command() }
+    assert marrow.sim_event_cancelled(s)
+    assert marrow.sim_sky_override(s) == (-1i64, 0.0f32, 0.0f32)
+    assert local_count(s) == 2
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "weather-changer.unavailable")
+    provide { marrow.SimHost(s) } { assert marrow.Save.cfg_get("mode", "") == "CLEAR" }
+    assert quiet(s)
+}
+
+test "a busy state lease still consumes both client commands" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    provide { marrow.SimHost(s) } {
+        let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { assert false; return }
+        defer marrow.state_release(move lease)
+        assert run_command(s, "clientweather clear")
+        assert run_command(s, "cweather toggleTimer")
+    }
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "weather-changer.unavailable")
+    assert quiet(s)
+}
+
+test "the timer is optional, survives manual choices and never survives a restart" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    assert run_command(s, "clientweather toggleTimer")
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "weather-changer.timer.on")
+    assert run_command(s, "cweather thunder")
+    assert run_command(s, "cweather toggleTimer")
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "weather-changer.timer.off")
+    assert run_command(s, "clientweather toggleTimer")
+    shutdown(s)
+    assert run_command(s, "cweather toggleTimer")
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "weather-changer.timer.on")
+    assert quiet(s)
+}
+
+test "syntax diagnostics use known literal context and do not reflect arbitrary input" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    assert run_command(s, "clientweather")
+    assert local_count(s) == 2
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "command.context.here")
+    assert run_command(s, "cweather Clear")
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "\"9\"")
+    assert run_command(s, "clientweather rain \"click_event\"")
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "\"19\"")
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "...ther rain ")
+    assert !local_has(s, marrow.CLIENT_MSG_SYSTEM, "click_event")
+    assert quiet(s)
+}
+
+test "initial host rejection is visible once and explicit input can retry" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    marrow.sim_set_command_text(s, "cweather rain")
+    provide { marrow.SimHost(s), RefusedSky } {
+        on_client_command()
+        for _ in 0u64..20u64 { on_client_tick() }
+        assert marrow.Save.cfg_get("mode", "") == ""
+    }
+    assert marrow.sim_event_cancelled(s)
+    assert local_count(s) == 1
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "weather-changer.unavailable")
+    assert quiet(s)
+    assert run_command(s, "clientweather rain")
+    assert local_count(s) == 2
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "weather-changer.rain")
+    assert marrow.sim_sky_override(s) == (-1i64, 1.0f32, 0.0f32)
+}
+
+test "component injection and long command suffixes never enter local diagnostics" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    let suffix = "{\"text\":\"test_marker\",\"click_event\":{}}"
+    for _ in 0u64..2048u64 { suffix.push("☁") }
+    for root in ["cweather", "clientweather"] {
+        assert run_command(s, "${root} rain ${suffix}")
+        assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "command.unknown.argument")
+        assert !local_has(s, marrow.CLIENT_MSG_SYSTEM, "test_marker")
+        assert !local_has(s, marrow.CLIENT_MSG_SYSTEM, "click_event")
+    }
+    assert local_count(s) == 2
+    assert marrow.sim_sky_override(s) == (-1i64, -1.0f32, -1.0f32)
+    assert quiet(s)
+}
+
+test "debug chords do not select a weather binding" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    set_up_keys(s)
+    marrow.sim_set_key(s, marrow.KEY_F3, true)
+    press(s, 14, marrow.RAW_INPUT_ACTION_PRESS)
+    press(s, 14, marrow.RAW_INPUT_ACTION_RELEASE)
+    assert local_count(s) == 0
+    marrow.sim_set_key(s, marrow.KEY_F3, false)
+    press(s, 14, marrow.RAW_INPUT_ACTION_PRESS)
+    assert local_count(s) == 1
+    assert local_has(s, marrow.CLIENT_MSG_ACTIONBAR, "weather-changer.rain")
+    assert quiet(s)
+}
+
+test "mixed commands, key edges and reloads stay local and preserve the last valid choice" (seed: u64, mut t: std.Tape) {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    set_up_keys(s)
+    let choice = Mode.Off
+    let epoch = 1u64
+    let root = if seed % 2u64 == 0 { "cweather" } else { "clientweather" }
+    for _ in 0u64..24u64 {
+        match t.pick(11u64) {
+            0 => { assert run_command(s, "${root} clear"); choice = .Clear },
+            1 => { assert run_command(s, "${root} off"); choice = .Off },
+            2 => { press(s, 14, marrow.RAW_INPUT_ACTION_PRESS); choice = .Rain },
+            3 => { press(s, 13, marrow.RAW_INPUT_ACTION_PRESS); choice = .Thunder },
+            4 => { press(s, 12, marrow.RAW_INPUT_ACTION_REPEAT) },
+            5 => { assert run_command(s, "${root} rain off") },
+            6 => { assert !run_command(s, "weather clear") },
+            7 => {
+                marrow.sim_set_gui_screen(s, true, 42)
+                press(s, 18, marrow.RAW_INPUT_ACTION_PRESS)
+                marrow.sim_set_gui_screen(s, false, 0)
+            },
+            8 => {
+                epoch += 1u64
+                marrow.sim_clear_sky_override(s)
+                join_game(s, epoch, 0)
+            },
+            9 => { provide { marrow.SimHost(s) } { on_config_reload() } },
+            _ => { shutdown(s); marrow.sim_clear_sky_override(s) },
+        }
+        provide { marrow.SimHost(s) } {
+            on_client_tick()
+            assert marrow.Save.cfg_get("mode", "") == mode_name(choice)
+        }
+        let (rain, thunder) = levels(choice)
+        assert marrow.sim_sky_override(s) == (-1i64, rain, thunder)
+        assert quiet(s)
+    }
+}
+
+priv fn deadline(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    provide { marrow.SimHost(s) } {
+        let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { assert false; return 0u64 }
+        defer marrow.state_release(move lease)
+        lease.value.due
+    }
+}
+
+priv fn tick_at(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, now: u64) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.time_ns = now
+    })
+    provide { marrow.SimHost(s) } { on_client_tick() }
+}
+
+test "a timer deadline takes one local step, and disabling it keeps the last sky" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    assert run_command(s, "cweather toggleTimer")
+    let before = deadline(s)
+    assert before > 0u64
+    tick_at(s, before - 1u64)
+    assert deadline(s) == before
+    assert marrow.sim_sky_override(s) == (-1i64, -1.0f32, -1.0f32)
+    let advanced = false
+    for _ in 0u64..32u64 {
+        let next = deadline(s)
+        tick_at(s, next)
+        assert deadline(s) > next
+        if marrow.sim_sky_override(s) != (-1i64, -1.0f32, -1.0f32) {
+            advanced = true
+            break
+        }
+    }
+    assert advanced
+    assert local_count(s) == 1
+    let current = marrow.sim_sky_override(s)
+    let after = deadline(s)
+    assert run_command(s, "clientweather toggleTimer")
+    assert deadline(s) == 0u64
+    tick_at(s, after + 2_000_000_000_000u64)
+    assert deadline(s) == 0u64
+    assert marrow.sim_sky_override(s) == current
+    assert local_count(s) == 2
+    assert quiet(s)
+}
+
+test "a host rejection during a timer change stops further rolls and preserves the last preference" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    assert run_command(s, "clientweather off")
+    assert run_command(s, "cweather toggleTimer")
+    for _ in 0u64..32u64 {
+        let next = deadline(s)
+        if next == 0 { break }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.time_ns = next
+        })
+        provide { marrow.SimHost(s), RefusedSky } { on_client_tick() }
+    }
+    assert deadline(s) == 0
+    assert local_count(s) == 3
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "weather-changer.unavailable")
+    tick_at(s, 99_000_000_000_000u64)
+    assert local_count(s) == 3
+    assert marrow.sim_sky_override(s) == (-1i64, -1.0f32, -1.0f32)
+    provide { marrow.SimHost(s) } { assert marrow.Save.cfg_get("mode", "") == "OFF" }
+    assert run_command(s, "clientweather rain")
+    assert local_has(s, marrow.CLIENT_MSG_SYSTEM, "weather-changer.rain")
+    assert deadline(s) == 0
+    assert quiet(s)
+}
+
+test "manual changes during a timer keep the client clock phase" {
+    let s = fixture()
+    defer marrow.sim_close(move s)
+    defer shutdown(s)
+    tick_at(s, 55u64 * MINUTE + 44_000_000_000u64)
+    assert run_command(s, "clientweather toggleTimer")
+    let dry = deadline(s)
+    assert dry >= 56u64 * MINUTE && dry <= 55u64 * MINUTE + MAX_DRY_MINUTES * MINUTE
+    assert run_command(s, "cweather rain")
+    assert deadline(s) == 57u64 * MINUTE
+    assert run_command(s, "cweather clear")
+    assert deadline(s) == dry
+    assert run_command(s, "cweather toggleTimer")
+    assert deadline(s) == 0
+    assert run_command(s, "cweather toggleTimer")
+    assert deadline(s) == dry
+    join_game(s, 2, 0)
+    tick_at(s, 55u64 * MINUTE + 50_000_000_000u64)
+    assert deadline(s) == dry
+    tick_at(s, 420u64 * MINUTE)
+    assert deadline(s) > 420u64 * MINUTE
+    assert local_count(s) == 5
+    tick_at(s, std.u64.MAX)
+    assert deadline(s) == 0
+    assert local_count(s) == 5
+    assert quiet(s)
+}

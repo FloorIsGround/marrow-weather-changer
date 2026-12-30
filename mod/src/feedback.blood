@@ -1,0 +1,24 @@
+namespace weather_changer
+
+// Use vanilla's localized command diagnostics. Only literal names we support
+// enter the component. User-provided suffixes never become formatted text.
+priv fn usage_error(line: str) needs { marrow.Ui, marrow.Core } {
+    let root = if line.starts_with("clientweather") { "clientweather" } else { "cweather" }
+    let bytes: [u8] = line
+    let start = root.len()
+    while start < line.len() && bytes[start] == ' ' { start += 1 }
+    if start == line.len() {
+        message("{\"translate\":\"command.unknown.command\",\"color\":\"red\"}", marrow.CLIENT_MSG_SYSTEM)
+        message("{\"text\":\"${root}\",\"color\":\"gray\",\"extra\":[{\"translate\":\"command.context.here\",\"color\":\"red\",\"italic\":true}]}", marrow.CLIENT_MSG_SYSTEM)
+        return
+    }
+    let context = "${root} "
+    let rest = line[start..line.len()]
+    for word in ["off ", "rain ", "clear ", "thunder ", "toggleTimer ", "controls "] {
+        if rest.starts_with(word) { context.push(word); break }
+    }
+    let pos = context.len()
+    let preview = if pos <= 10 { context.clone() } else { "...${context[pos - 10u64..pos]}" }
+    let error = "{\"translate\":\"command.context.parse_error\",\"color\":\"red\",\"with\":[{\"translate\":\"command.unknown.argument\"},{\"text\":\"${pos}\"},{\"text\":\"${preview}\",\"extra\":[{\"translate\":\"command.context.here\"}]}]}"
+    message(error, marrow.CLIENT_MSG_SYSTEM)
+}

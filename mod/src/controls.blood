@@ -1,0 +1,276 @@
+namespace weather_changer
+
+priv const KEY_SCREEN: u16 = 1
+priv const WHITE: u32 = 0xffffffff
+priv const GREY: u32 = 0xa0a0a0ff
+priv const YELLOW: u32 = 0xffff55ff
+priv const RED: u32 = 0xff5555ff
+
+@derive(Copy)
+priv struct Editor {
+    pending: bool = false
+    refresh: bool = false
+    listening: u64 = ROWS
+    width: f32 = 0.0f32
+    height: f32 = 0.0f32
+    suppress_click: bool = false
+    unsupported: bool = false
+    last_focus: u64 = 0
+    save_failed: bool = false
+}
+
+priv fn tr(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let raw = [0u8; 256]
+    let size = marrow.Assets.localize(marrow.channel_hash(key), mut raw)
+    decode_text(raw, size) ?? fallback.clone()
+}
+
+priv fn row_label(row: u64) -> str needs { marrow.Assets } {
+    match row {
+        0 => tr("key.weather-changer.clear", "Local Weather: Clear"),
+        1 => tr("key.weather-changer.off", "Local Weather: Off"),
+        2 => tr("key.weather-changer.rain", "Local Weather: Rain"),
+        _ => tr("key.weather-changer.thunder", "Local Weather: Thunder"),
+    }
+}
+
+priv fn row_id(row: u64) -> str {
+    match row {
+        0 => "weather-changer:clear",
+        1 => "weather-changer:off",
+        2 => "weather-changer:rain",
+        _ => "weather-changer:thunder",
+    }
+}
+
+priv fn load_keys(mut c: Client, version: str) needs { marrow.Save, marrow.Input } {
+    c.editor.refresh = false
+    c.writable = version.is_empty() || version == CONFIG_VERSION
+    if c.writable { read_bindings(mut c.bindings) } else { c.bindings = Bindings {} }
+}
+
+priv fn open_controls(mut c: Client) needs { marrow.Core, marrow.Ui, marrow.Save, marrow.Input } {
+    c.editor = Editor {}
+    load_keys(mut c, marrow.Save.cfg_get("version", ""))
+    let flags = marrow.SCREEN_FLAG_MENU_BG | marrow.SCREEN_FLAG_ALLOW_OVER_MENU
+        | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_NO_OVERLAYS
+    if !marrow.Ui.open_local_screen_ex(KEY_SCREEN, flags) {
+        message("{\"translate\":\"weather-changer.controls.failed\",\"fallback\":\"Cannot open Weather Changer controls.\",\"color\":\"red\"}", marrow.CLIENT_MSG_SYSTEM)
+    }
+}
+
+/// Mod lists can request this page even before a world has loaded.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.Input } {
+    let .Some(event) = marrow.Ui.screen_event() else { return }
+    if event.kind != marrow.SCREEN_EVENT_OPEN_CONFIG
+        || event.target_mod_hash != marrow.channel_hash("weather-changer") { return }
+    let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { return }
+    defer marrow.state_release(move lease)
+    open_controls(mut lease.value)
+}
+
+// Explicit flush attempts are rate limited to once a second. Group fast
+// edits into a single follow-up write. The host still autosaves on close.
+priv fn save_keys(mut c: Client) needs { marrow.Core, marrow.Save } {
+    let now = marrow.Core.wall_time_ns()
+    if now < c.next_flush {
+        c.flush_pending = true
+        return
+    }
+    c.flush_pending = false
+    c.next_flush = if now > std.u64.MAX - 1_050_000_000u64 { std.u64.MAX } else { now + 1_050_000_000u64 }
+    c.editor.save_failed = !marrow.Save.cfg_flush()
+    if c.editor.save_failed {
+        marrow.Core.log(.Warn, "Key bindings are active but could not be saved yet.")
+    }
+}
+
+// An input event can arrive between a resize or a focus change and the next
+// draw. Check the editor's geometry in both places before accepting a press.
+priv fn check_view(mut editor: Editor, w: f32, h: f32) needs { marrow.Input } {
+    if w != editor.width || h != editor.height || !marrow.Input.window_focused() {
+        editor.listening = ROWS
+        editor.unsupported = false
+        editor.width = w
+        editor.height = h
+    }
+}
+
+// Only cancel the key or button being assigned, and only in our own screen.
+// A fresh key-down is required, so the opener's release cannot bind itself.
+priv fn capture(mut c: Client, event: marrow.RawInputEvent) needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Save } {
+    if !c.writable || c.editor.listening >= ROWS { return }
+    let (w, h) = marrow.Ui.viewport()
+    check_view(mut c.editor, w, h)
+    if c.editor.listening >= ROWS { return }
+    if event.kind != marrow.RAW_INPUT_KEY && event.kind != marrow.RAW_INPUT_MOUSE_BTN { return }
+    if event.action != marrow.RAW_INPUT_ACTION_PRESS { return }
+    marrow.Core.cancel_event()
+    let row = c.editor.listening
+    let escape = event.kind == marrow.RAW_INPUT_KEY && event.code == marrow.KEY_ESCAPE.to_i32()
+    let code = pressed_code(event)
+    c.editor.suppress_click = true
+    if !escape && code == 0 {
+        c.editor.unsupported = true
+        return
+    }
+    let target = if escape { 0i32 } else { code }
+    c.editor.unsupported = !bind(mut c.bindings, row, target)
+    if !c.editor.unsupported {
+        save_keys(mut c)
+        c.editor.listening = ROWS
+        c.editor.last_focus = 0
+        marrow.Ui.set_focus(marrow.channel_hash(row_id(row)))
+    }
+}
+
+priv fn width_of(text: str) -> f32 needs { marrow.Ui } {
+    marrow.Ui.measure_text(text, 0, 1.0f32, 0)
+}
+
+priv fn shorten(text: str, limit: f32) -> str needs { marrow.Ui } {
+    if width_of(text) <= limit { return text.clone() }
+    let bytes: [u8] = text
+    let len = text.len()
+    while len > 0 {
+        len = marrow.utf8_truncate_len(bytes, len - 1u64)
+        let short = text[0u64..len]
+        if width_of(short) + width_of("...") <= limit { return "${short}..." }
+    }
+    ""
+}
+
+priv fn caption(id: str, text: str, x: f32, y: f32, w: f32, center: bool, rgba: u32) needs { marrow.Ui } {
+    let shown = shorten(text, w)
+    let pad = if center { ((w - width_of(shown)) * 0.5f32).to_i32().to_f32() } else { 0.0f32 }
+    marrow.Ui.glyph_run(id, shown, x + pad, y, 0, 1.0f32, rgba, marrow.GLYPH_FLAG_SHADOW)
+}
+
+priv fn fill(x: f32, y: f32, w: f32, h: f32, color: u32) needs { marrow.Ui } {
+    if w <= 0.0f32 || h <= 0.0f32 { return }
+    marrow.Ui.surface(marrow.rect(x, y, w, h), marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT, rgba0: color, rgba1: 0, radius_px: 0, border_half_px: 0
+        uv: (0, 0, 0, 0), aux: (0, 0, 0, 0), flags: 0
+    })
+}
+
+priv fn marked_key(key: str, area: marrow.Rect, waiting: bool) needs { marrow.Ui } {
+    let shown = shorten(key, area.w - 24.0f32)
+    let width = width_of(shown)
+    let x = area.x + ((area.w - width) * 0.5f32).to_i32().to_f32()
+    let y = area.y + 6.0f32
+    let color = if waiting { YELLOW } else { RED }
+    caption("", if waiting { ">" } else { "[" }, x - 9.0f32, y, 8.0f32, true, color)
+    caption("", shown, x, y, width, false, WHITE)
+    caption("", if waiting { "<" } else { "]" }, x + width + 1.0f32, y, 8.0f32, true, color)
+    if waiting { fill(x, y + 8.0f32, width, 1.0f32, WHITE) }
+}
+
+priv fn button(mut editor: Editor, id: str, label: str, spoken: str, area: marrow.Rect, enabled: bool, tint: u32,
+               tip: str) -> bool needs { marrow.Ui } {
+    let inter = marrow.Ui.sense_ex(id, .Button, spoken, 0.0f32, false, enabled, area)
+    let hot = enabled && (inter.hovered || inter.focused)
+    let sprite = if !enabled { theme.SPR_BTN_DISABLED } else if hot { theme.SPR_BTN_HOVER } else { theme.SPR_BTN_IDLE }
+    marrow.Ui.nine_slice(sprite, area, 1.0f32, false, WHITE)
+    let color = if enabled { tint } else { GREY }
+    if color == RED || color == YELLOW {
+        marked_key(label, area, color == YELLOW)
+    } else {
+        caption("", label, area.x + 4.0f32, area.y + 6.0f32, area.w - 8.0f32, true, color)
+    }
+    if hot && editor.listening == ROWS {
+        if !tip.is_empty() { marrow.Ui.tooltip(id, tip) }
+        else if width_of(label) > area.w - 8.0f32 { marrow.Ui.tooltip(id, label) }
+        if inter.focused && editor.last_focus != marrow.channel_hash(id) {
+            editor.last_focus = marrow.channel_hash(id)
+            let description = if tip.is_empty() { spoken.clone() } else { "${spoken}. ${tip}" }
+            let _ = marrow.Ui.narrate(description, false)
+        }
+    }
+    inter.clicked && enabled && editor.listening == ROWS && !editor.suppress_click
+}
+
+priv fn draw_keys(mut c: Client) needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    if c.editor.refresh { load_keys(mut c, marrow.Save.cfg_get("version", "")) }
+    if c.writable && c.flush_pending && marrow.Core.wall_time_ns() >= c.next_flush { save_keys(mut c) }
+    let (w, h) = marrow.Ui.viewport()
+    check_view(mut c.editor, w, h)
+    if c.writable && c.bindings.revision != marrow.Input.keybinds_revision() {
+        read_bindings(mut c.bindings)
+    }
+    if c.bindings.dirty { find_conflicts(mut c.bindings) }
+    let compact = h < 200.0f32
+    let span = if w < 360.0f32 { w - 20.0f32 } else { 340.0f32 }
+    let left = ((w - span) * 0.5f32).to_i32().to_f32()
+    let right = left + span
+    let title_y = if compact { 8.0f32 } else { 12.0f32 }
+    let head_y = if compact { 28.0f32 } else { 40.0f32 }
+    let step = if compact { 22.0f32 } else { 24.0f32 }
+    let top = head_y - 8.0f32
+    fill(0.0f32, top, w, h - top - 32.0f32, 0x00000080u32)
+    let reset = tr("controls.reset", "Reset")
+    let hint = tr("weather-changer.controls.prompt", "Press a key or mouse button. Esc to unbind.")
+    caption("weather-changer:title", tr("controls.keybinds.title", "Key Binds"), left, title_y, span, true, WHITE)
+    caption("weather-changer:category", tr("key.category.weather-changer.main", "Weather Changer"), left, head_y, span, true, WHITE)
+    let any = false
+    for row in 0u64..ROWS {
+        let id = row_id(row)
+        let name = row_label(row)
+        let y = head_y + 14.0f32 + step * row.to_f32()
+        let bound = c.bindings.codes[row] != 0
+        if bound { any = true }
+        let key = if bound { c.bindings.labels[row].clone() } else { tr("key.keyboard.unknown", "Not Bound") }
+        let waiting = c.editor.listening == row
+        let conflict = !c.bindings.conflicts[row].is_empty()
+        let color = if waiting { YELLOW } else if conflict { RED } else { WHITE }
+        let tip = if conflict {
+            let prefix = tr("weather-changer.controls.conflict", "Also used for")
+            "${prefix} ${c.bindings.conflicts[row]}"
+        } else { "" }
+        caption("${id}-label", name, left, y + 6.0f32, span - 148.0f32, false, WHITE)
+        if button(mut c.editor, id, key, "${name}, ${key}", marrow.rect(right - 144.0f32, y, 90.0f32, 20.0f32),
+                  c.writable, color, tip) {
+            c.editor.listening = row
+            c.editor.unsupported = false
+            let _ = marrow.Ui.narrate("${name}. ${hint}", true)
+        }
+        if button(mut c.editor, "${id}-reset", reset, "${reset} ${name}", marrow.rect(right - 50.0f32, y, 50.0f32, 20.0f32),
+                  c.writable && bound, WHITE, "") {
+            if bind(mut c.bindings, row, 0) { save_keys(mut c) }
+            c.editor.last_focus = 0
+            marrow.Ui.set_focus(marrow.channel_hash(id))
+        }
+    }
+    let status = if !c.writable { tr("weather-changer.controls.version", "Unknown config version. Keys are read-only.") }
+        else if c.editor.unsupported { tr("weather-changer.controls.unknown", "Unknown key. Try another or press Esc.") }
+        else if c.editor.listening < ROWS { hint.clone() }
+        else if c.editor.save_failed { tr("weather-changer.controls.save", "Couldn't save keys. Changes may be temporary.") }
+        else { "" }
+    if !status.is_empty() {
+        caption("weather-changer:prompt", status, left, if compact { 136.0f32 } else { 154.0f32 }, span, true, WHITE)
+    }
+    let footer_y = h - (if compact { 26.0f32 } else { 27.0f32 })
+    let half = if span >= 308.0f32 { 150.0f32 } else { ((span - 8.0f32) * 0.5f32).to_i32().to_f32() }
+    let middle = (w * 0.5f32).to_i32().to_f32()
+    let reset_all = tr("controls.resetAll", "Reset Keys")
+    let done = tr("gui.done", "Done")
+    if button(mut c.editor, "weather-changer:reset", reset_all, reset_all,
+              marrow.rect(middle - 4.0f32 - half, footer_y, half, 20.0f32), c.writable && any, WHITE, "") {
+        unbind_all(mut c.bindings)
+        save_keys(mut c)
+        marrow.Ui.set_focus(marrow.channel_hash("weather-changer:done"))
+    }
+    if button(mut c.editor, "weather-changer:done", done, done,
+              marrow.rect(middle + 4.0f32, footer_y, half, 20.0f32), true, WHITE, "") {
+        let _ = marrow.Ui.close_local_screen()
+    }
+    c.editor.suppress_click = false
+}
+
+/// No permanent HUD. Only draw while our own local key editor is visible.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    if marrow.Ui.gui_screen_id() != KEY_SCREEN.to_u32() { return }
+    let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { return }
+    defer marrow.state_release(move lease)
+    draw_keys(mut lease.value)
+}
